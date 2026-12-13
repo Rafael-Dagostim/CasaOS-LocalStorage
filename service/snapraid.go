@@ -7,14 +7,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/ReCasaOS/CasaOS-LocalStorage/pkg/config"
 	"github.com/shirou/gopsutil/v3/disk"
+	"go.uber.org/zap"
 )
 
 // Protecting the pooled disks with SnapRAID: one or two parity disks hold what is needed to rebuild a data disk that dies, and each data disk stays a plain
@@ -99,11 +103,19 @@ type SnapRAIDState struct {
 	Last       map[string]SnapRAIDResult `json:"last"`
 	// Missing are the disks that are not mounted where they were set up.
 	Missing []string `json:"missing,omitempty"`
+	// Unprotected are the disks of a merged storage SnapRAID protects that are not among its data disks: files the pool puts there have no parity (CasaOS#329).
+	Unprotected []string `json:"unprotected,omitempty"`
+	// SyncNeeded: the data disks changed since the last sync that went well, so what is on the new ones has no parity yet.
+	SyncNeeded bool `json:"sync_needed,omitempty"`
 }
 
 type snapraidFile struct {
 	Config SnapRAIDConfig            `json:"config"`
 	Last   map[string]SnapRAIDResult `json:"last"`
+	// DataChangedAt is when the data disks last changed (zero on a box set up before CasaOS#329, whose last sync is taken as covering them).
+	DataChangedAt time.Time `json:"data_changed_at"`
+	// SyncedData are the data disks of the last sync that went well: SyncNeeded until they are the ones set up.
+	SyncedData []SnapRAIDDisk `json:"synced_data,omitempty"`
 }
 
 // Seams for the tests.
@@ -120,6 +132,28 @@ var (
 			return 0, 0, 0, err
 		}
 		return u.Total, u.Free, u.Used, nil
+	}
+	// snapraidPools answers, for each merged storage, the mount points of its disks.
+	snapraidPools = func() [][]string {
+		if MyService == nil {
+			return nil
+		}
+		merges, err := MyService.LocalStorage().GetMerges(nil)
+		if err != nil {
+			logger.Error("error when reading the merged storages: disks outside SnapRAID cannot be told", zap.Error(err))
+			return nil
+		}
+		pools := make([][]string, 0, len(merges))
+		for _, m := range merges {
+			var paths []string
+			for _, v := range m.SourceVolumes {
+				if v != nil && v.MountPoint != "" {
+					paths = append(paths, v.MountPoint)
+				}
+			}
+			pools = append(pools, paths)
+		}
+		return pools
 	}
 )
 
@@ -211,7 +245,16 @@ func CheckSnapRAIDDisks(data, parity []string) error {
 		}
 	}
 	for _, path := range parity {
-		if _, free, _, err := snapraidUsage(filepath.Clean(path)); err == nil && free < mostUsed {
+		path = filepath.Clean(path)
+		// the parity file of an earlier setup is rewritten in place, so the room it holds counts as free: without it, adding a disk to a full array was refused.
+		// Its blocks, not its length: a sparse file holds less than it says.
+		need := mostUsed
+		if info, err := os.Lstat(filepath.Join(path, "snapraid.parity")); err == nil && info.Mode().IsRegular() { // a link could point anywhere
+			if st, ok := info.Sys().(*syscall.Stat_t); ok {
+				need -= min(need, uint64(st.Blocks)*512)
+			}
+		}
+		if _, free, _, err := snapraidUsage(path); err == nil && free < need {
 			return fmt.Errorf("%w: %s", ErrSnapRAIDParitySize, path)
 		}
 	}
@@ -278,8 +321,14 @@ func SetSnapRAID(data, parity []string, maxRemoved, hour *int) (SnapRAIDConfig, 
 	if snapraidJob != nil {
 		return SnapRAIDConfig{}, ErrSnapRAIDBusy
 	}
-	f, _ := loadSnapRAID()
+	f, had := loadSnapRAID()
 	cfg := SnapRAIDConfig{Data: nameSnapRAIDDisks(f.Config.Data, data), Parity: parity, MaxRemoved: snapraidDefaultMaxRemoved, Hour: snapraidDefaultHour}
+	if had { // a change of disks keeps the schedule and the guard that were set
+		cfg.MaxRemoved, cfg.Hour = f.Config.MaxRemoved, f.Config.Hour
+	}
+	if !sameSnapRAIDData(f.Config.Data, cfg.Data) {
+		f.DataChangedAt = snapraidNow()
+	}
 	if maxRemoved != nil && *maxRemoved >= 0 {
 		cfg.MaxRemoved = *maxRemoved
 	}
@@ -291,6 +340,23 @@ func SetSnapRAID(data, parity []string, maxRemoved, hour *int) (SnapRAIDConfig, 
 		return SnapRAIDConfig{}, err
 	}
 	return cfg, saveSnapRAID(f)
+}
+
+// sameSnapRAIDData: the same disks, by name and place.
+func sameSnapRAIDData(a, b []SnapRAIDDisk) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := map[SnapRAIDDisk]bool{}
+	for _, d := range a {
+		seen[d] = true
+	}
+	for _, d := range b {
+		if !seen[d] {
+			return false
+		}
+	}
+	return true
 }
 
 // SnapRAIDUses says whether the storage mounted at mountPoint is a data disk of SnapRAID or keeps its parity: formatting or removing it would take the files, or the
@@ -399,8 +465,32 @@ func missingSnapRAIDDisks(cfg SnapRAIDConfig) []string {
 	return missing
 }
 
+// unprotectedSnapRAIDDisks are the disks of the pools that hold a data disk of cfg but are none of its disks: a disk added to the pool after the setup.
+func unprotectedSnapRAIDDisks(cfg SnapRAIDConfig, pools [][]string) []string {
+	held := map[string]bool{}
+	for _, d := range cfg.Data {
+		held[filepath.Clean(d.Path)] = true
+	}
+	// a parity disk that is also a branch of the pool holds files with no parity: it is not covered either
+	var out []string
+	for _, pool := range pools {
+		protected := false
+		for _, path := range pool {
+			protected = protected || held[filepath.Clean(path)]
+		}
+		for _, path := range pool {
+			if protected && !held[filepath.Clean(path)] && !slices.Contains(out, filepath.Clean(path)) {
+				out = append(out, filepath.Clean(path))
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // SnapRAIDStatus is what the dashboard shows now.
 func SnapRAIDStatus() SnapRAIDState {
+	pools := snapraidPools() // before the lock: the merges have locks of their own
 	snapraidMu.Lock()
 	defer snapraidMu.Unlock()
 	f, ok := loadSnapRAID()
@@ -413,6 +503,8 @@ func SnapRAIDStatus() SnapRAIDState {
 		cfg := f.Config
 		state.Config = &cfg
 		state.Missing = missingSnapRAIDDisks(cfg)
+		state.Unprotected = unprotectedSnapRAIDDisks(cfg, pools)
+		state.SyncNeeded = !f.DataChangedAt.IsZero() && !sameSnapRAIDData(cfg.Data, f.SyncedData)
 	}
 	return state
 }
